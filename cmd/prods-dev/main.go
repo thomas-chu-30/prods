@@ -44,6 +44,11 @@ func main() {
 
 func newHandler(backend, assets *url.URL) http.Handler {
 	appProxy := httputil.NewSingleHostReverseProxy(backend)
+	// Merely deleting Accept-Encoding lets the default Transport add gzip
+	// again. Clone it so HTML is requested uncompressed without global changes.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DisableCompression = true
+	appProxy.Transport = transport
 	appDirector := appProxy.Director
 	appProxy.Director = func(r *http.Request) {
 		appDirector(r)
