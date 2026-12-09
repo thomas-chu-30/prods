@@ -47,24 +47,27 @@ func newHandler(backend, assets *url.URL) http.Handler {
 	appDirector := appProxy.Director
 	appProxy.Director = func(r *http.Request) {
 		appDirector(r)
-		// HTML must be available for rewriting, including immutable public pages.
-		// Keep Host and Origin unchanged: the real Go server remains responsible
-		// for its usual session, CSRF, authorization and publication checks.
+		// Keep Host and Origin unchanged so Go retains its session, CSRF,
+		// authorization and publication checks. Fetch full, uncompressed HTML.
 		r.Header.Del("Accept-Encoding")
 		r.Header.Del("If-None-Match")
 		r.Header.Del("If-Modified-Since")
 	}
 	appProxy.ModifyResponse = rewriteResponse
 	assetProxy := httputil.NewSingleHostReverseProxy(assets)
-	// ReverseProxy forwards WebSocket upgrades as well as module/CSS requests.
-	// Keep /__dev/ intact; it is also Vite's configured base and HMR path.
+	// ReverseProxy also forwards WebSocket upgrades. Keep Vite's base intact.
+	assetProxy.ModifyResponse = func(response *http.Response) error {
+		setNoStore(response.Header)
+		return nil
+	}
 	for _, proxy := range []*httputil.ReverseProxy{appProxy, assetProxy} {
 		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
-			// Do not log request URLs: an Installer URL can carry a claim token.
+			// Installer URLs can carry claim tokens; never log request URLs.
 			http.Error(w, "development upstream unavailable; check Go and Vite terminals", http.StatusBadGateway)
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setNoStore(w.Header())
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
 		ip := net.ParseIP(host)
 		if err != nil || ip == nil || !ip.IsLoopback() || r.Host != devAddress {
@@ -78,7 +81,6 @@ func newHandler(backend, assets *url.URL) http.Handler {
 		for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
 			r.Header.Del(name)
 		}
-		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.Path == devPrefix+"preamble.js" {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -99,7 +101,15 @@ func newHandler(backend, assets *url.URL) http.Handler {
 	})
 }
 
+func setNoStore(header http.Header) {
+	// Apply to upstream responses too: ReverseProxy copies their headers over
+	// the handler's headers, including immutable cache policies from Go/Vite.
+	header.Set("Cache-Control", "no-store")
+	header.Del("Expires")
+}
+
 func rewriteResponse(response *http.Response) error {
+	setNoStore(response.Header)
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if mediaType != "text/html" || response.Request.Method == http.MethodHead || response.StatusCode == http.StatusPartialContent {
 		return nil
@@ -122,12 +132,10 @@ func rewriteResponse(response *http.Response) error {
 	if !changed {
 		return nil
 	}
-	response.Header.Set("Cache-Control", "no-store")
 	for _, name := range []string{"ETag", "Last-Modified", "Accept-Ranges", "Content-Encoding"} {
 		response.Header.Del(name)
 	}
-	// Scripts stay same-origin and external: no unsafe-inline or unsafe-eval
-	// script exception is needed. Only the development WebSocket is added.
+	// External same-origin scripts need no unsafe-inline/unsafe-eval exception.
 	policy := response.Header.Get("Content-Security-Policy")
 	if policy != "" {
 		policy = strings.ReplaceAll(policy, "connect-src 'self'", "connect-src 'self' ws://"+devAddress)
@@ -143,7 +151,7 @@ func moduleTag(path string) string {
 func rewriteHTML(body []byte) ([]byte, bool) {
 	original := string(body)
 	page := original
-	publicScript := strings.Contains(page, `/static/public/public-islands.js`)
+	publicScript := strings.Contains(page, `<script type="module" src="/static/public/public-islands.js"></script>`)
 	publicCSS := strings.Contains(page, `<link rel="stylesheet" href="/static/public/public.css">`)
 	for _, asset := range []struct{ built, source string }{
 		{"system/system.js", "src/system/main.tsx"},
@@ -152,8 +160,7 @@ func rewriteHTML(body []byte) ([]byte, bool) {
 	} {
 		page = strings.ReplaceAll(page, `<script type="module" src="/static/`+asset.built+`"></script>`, moduleTag(asset.source))
 	}
-	// Loading CSS as a Vite module registers its HMR lifecycle. Public CSS
-	// otherwise only gets copied by build-styles.mjs and is not in a JS graph.
+	// Vite CSS modules register HMR; public CSS is otherwise copied, not imported.
 	for _, asset := range []struct{ built, source string }{
 		{"system/system.css", "src/dev/system-style.ts"},
 		{"admin/style.css", "src/admin/style.css"},
@@ -168,6 +175,6 @@ func rewriteHTML(body []byte) ([]byte, bool) {
 	if page == original {
 		return body, false
 	}
-	page = strings.Replace(page, "<head>", "<head>"+moduleTag("@vite/client")+moduleTag("preamble.js"), 1)
+	page = strings.Replace(page, "<head>", "<head>"+moduleTag("preamble.js")+moduleTag("@vite/client"), 1)
 	return []byte(page), true
 }
